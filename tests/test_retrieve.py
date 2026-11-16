@@ -35,12 +35,15 @@ def markdown(
     status: str = "active",
     agent_scope: str = "shared",
     valid_until: str = "",
-    verified_at: str = "2026-08-08",
+    verified_at: str | None = None,
     review_after_days: int | None = None,
     verification_mode: str = "",
     memory_id: str = "",
     extra: str = "",
 ) -> str:
+    if verified_at is None:
+        # Non-temporal cases stay current, including yesterday's as-of queries.
+        verified_at = (dt.date.today() - dt.timedelta(days=1)).isoformat()
     valid_line = f"valid_until: {valid_until}\n" if valid_until else ""
     verified_line = f"verified_at: {verified_at}\n" if verified_at else ""
     review_line = f"review_after_days: {review_after_days}\n" if review_after_days else ""
@@ -67,6 +70,22 @@ def markdown(
         "## 历史\n\n"
         "This must not be preferred.\n"
     )
+
+
+class MarkdownFixtureTests(unittest.TestCase):
+    def test_default_date_moves_with_clock_but_explicit_dates_are_preserved(self) -> None:
+        for today in (dt.date(2026, 11, 6), dt.date(2026, 11, 7), dt.date(2030, 1, 1)):
+            with self.subTest(today=today):
+                with mock.patch.object(dt, "date", wraps=dt.date) as clock:
+                    clock.today.return_value = today
+                    default = markdown("current")
+                    explicit = markdown("fixed", verified_at="2026-08-08")
+                    unverified = markdown("unverified", verified_at="")
+                expected = (today - dt.timedelta(days=1)).isoformat()
+                self.assertIn(f"verified_at: {expected}\n", default)
+                self.assertIn("verified_at: 2026-08-08\n", explicit)
+                self.assertNotIn("verified_at:", unverified)
+                self.assertNotIn("review_after_days:", default)
 
 
 class TempVault:
@@ -545,11 +564,12 @@ class RetrievalIntegrationTests(unittest.TestCase):
     def test_current_markdown_frontmatter_is_authoritative_and_scoped(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
             fixture = TempVault(Path(raw_root))
+            verified_at = (dt.date.today() - dt.timedelta(days=1)).isoformat()
             fixture.write("项目/global.md", markdown("global", project_id="global"))
             fixture.write("项目/unscoped.md", markdown("unscoped", project_id=""))
             fixture.write(
                 "项目/current.md",
-                markdown("current", project_id="ailu"),
+                markdown("current", project_id="ailu", verified_at=verified_at),
             )
             fixture.write("项目/other.md", markdown("other", project_id="other-project"))
             fixture.write("项目/app.md", markdown("app", app_id="other-app"))
@@ -567,7 +587,7 @@ class RetrievalIntegrationTests(unittest.TestCase):
             self.assertEqual(set(by_path), {"项目/current.md"})
             self.assertEqual(by_path["项目/current.md"]["policy"]["scope_status"], "current_project")
             self.assertTrue(by_path["项目/current.md"]["can_authorize_action"])
-            self.assertEqual(by_path["项目/current.md"]["verified_at"], "2026-08-08")
+            self.assertEqual(by_path["项目/current.md"]["verified_at"], verified_at)
             self.assertEqual(by_path["项目/current.md"]["excerpt"], "current canonical summary")
             self.assertNotIn("This must not be preferred", completed.stdout)
             missing_scope = fixture.run_retrieve(project_id="")
@@ -2010,6 +2030,52 @@ class RetrievalBoundaryUnitTests(unittest.TestCase):
             self.assertTrue(
                 recorded.call_args.kwargs["requires_live_verification"]
             )
+
+    def test_default_project_review_boundary_and_historical_ledger_priority(self) -> None:
+        today = dt.date.today()
+        with tempfile.TemporaryDirectory() as raw_root:
+            vault = Path(raw_root) / "vault"
+            project = vault / "项目"
+            project.mkdir(parents=True)
+            target = project / "review-boundary.md"
+            candidate = retrieve.Candidate(str(target), "项目/review-boundary.md", 1)
+            for historical in (False, True):
+                as_of = today - dt.timedelta(days=int(historical))
+                for age, review_status in ((89, "current"), (90, "due_today"), (91, "overdue")):
+                    with self.subTest(historical=historical, age=age):
+                        verified_at = as_of - dt.timedelta(days=age)
+                        target.write_text(
+                            markdown("review boundary", app_id="", project_id="global",
+                                     verified_at=verified_at.isoformat()),
+                            encoding="utf-8",
+                        )
+                        with mock.patch.object(
+                            retrieve.observability, "record_opened_original", return_value="event-id",
+                        ) as recorded:
+                            payload = self.run_direct(
+                                vault, [candidate], actor="test", app_id="", project_id="",
+                                as_of=as_of.isoformat(),
+                            )
+                        item = payload["results"][0]  # type: ignore[index]
+                        overdue = review_status == "overdue"
+                        expected_warnings = [search.REVIEW_OVERDUE_WARNING] if overdue else []
+                        if historical:
+                            expected_warnings.append("historical_as_of_reference_only")
+                        self.assertEqual(item["policy"]["review_after_days"], 90)
+                        self.assertEqual(item["policy"]["review_status"], review_status)
+                        self.assertEqual(item["policy"]["review_due_at"],
+                                         (verified_at + dt.timedelta(days=90)).isoformat())
+                        self.assertEqual(item["live_verification"]["reasons"], expected_warnings)
+                        # The inferred review policy remains visible to metadata shadow checks.
+                        policy_warnings = expected_warnings + (
+                            [] if historical or overdue else ["metadata_gate_would_block"]
+                        )
+                        self.assertEqual(item["policy"]["warnings"], policy_warnings)
+                        self.assertEqual(item["as_of_status"], "historical" if historical else "current")
+                        self.assertEqual(item["can_authorize_action"], not (historical or overdue))
+                        self.assertEqual(item["requires_live_verification"], historical or overdue)
+                        self.assertEqual(recorded.call_args.kwargs["policy_state"],
+                                         "overdue" if overdue else "unknown" if historical else "current")
 
     def test_invalid_as_of_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as raw_root:
