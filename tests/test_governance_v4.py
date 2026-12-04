@@ -468,13 +468,15 @@ class GovernanceV4Tests(unittest.TestCase):
                 "ACTION_SENSITIVE_FACT_REQUIRED",
             )
 
+        today = dt.date.today()
         atomic = ordinary.replace(
             "risk_class: ordinary",
             "risk_class: action_sensitive",
         ).replace(
             "review_after_days: 90\n",
             "review_after_days: 90\nfact_key: project.owner\n"
-            "valid_from: 2026-08-01\nvalid_until: \"\"\nverified_at: 2026-08-24\n",
+            f"valid_from: {(today - dt.timedelta(days=2)).isoformat()}\n"
+            f"valid_until: \"\"\nverified_at: {today.isoformat()}\n",
         )
         memory_write._validate_write_temporal_gate(
             proposal_text=atomic,
@@ -505,11 +507,8 @@ class GovernanceV4Tests(unittest.TestCase):
             )
         self.assertEqual(caught.exception.reason_code, "ACTION_SENSITIVE_FACT_REQUIRED")
 
-        today = dt.date.today()
         expiring = (
             atomic.replace("temporal_policy: reviewable", "temporal_policy: expiring")
-            .replace("valid_from: 2026-08-01", f"valid_from: {(today - dt.timedelta(days=2)).isoformat()}")
-            .replace("verified_at: 2026-08-24", f"verified_at: {today.isoformat()}")
             .replace('valid_until: ""', f"valid_until: {(today + dt.timedelta(days=1)).isoformat()}")
         )
         memory_write._validate_write_temporal_gate(

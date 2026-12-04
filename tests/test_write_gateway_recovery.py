@@ -105,9 +105,10 @@ class CommittedContentUpdateRecoveryTests(unittest.TestCase):
         memory_id: str,
         action_sensitive: bool = False,
     ) -> str:
+        today = dt.date.today().isoformat()
         fact_fields = (
             "fact_key: recovery.add\n"
-            "valid_from: 2026-08-25\n"
+            f"valid_from: {today}\n"
             if action_sensitive
             else ""
         )
@@ -125,7 +126,7 @@ class CommittedContentUpdateRecoveryTests(unittest.TestCase):
             "sensitivity: normal\n"
             f"risk_class: {'action_sensitive' if action_sensitive else 'ordinary'}\n"
             "temporal_policy: reviewable\n"
-            "verified_at: 2026-08-25\n"
+            f"verified_at: {today}\n"
             "review_after_days: 90\n"
             f"{fact_fields}"
             "---\n\n"
